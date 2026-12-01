@@ -1,0 +1,6 @@
+node_modules/
+uploads/
+baileys_auth_info/
+.env
+*.log
+EOF
