@@ -1,4 +1,5 @@
 node_modules/
+README.md
 uploads/
 baileys_auth_info/
 .env
