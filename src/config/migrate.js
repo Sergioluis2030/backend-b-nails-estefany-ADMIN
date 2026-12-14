@@ -40,11 +40,24 @@ CREATE TABLE IF NOT EXISTS clientes (
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- Tabla bloqueos (días completos y horarios puntuales)
+CREATE TABLE IF NOT EXISTS bloqueos (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  fecha DATE NOT NULL,
+  hora VARCHAR(5),
+  motivo VARCHAR(255),
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  CONSTRAINT chk_bloqueos_hora_formato CHECK (hora IS NULL OR hora ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$')
+);
+
 -- Índices
 CREATE INDEX IF NOT EXISTS idx_reservas_fecha ON reservas(fecha);
 CREATE INDEX IF NOT EXISTS idx_reservas_estado ON reservas(estado);
 CREATE INDEX IF NOT EXISTS idx_clientes_correo ON clientes(correo);
 CREATE INDEX IF NOT EXISTS idx_clientes_telefono ON clientes(telefono);
+CREATE INDEX IF NOT EXISTS idx_bloqueos_fecha ON bloqueos(fecha);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bloqueos_fecha_dia_completo ON bloqueos(fecha) WHERE hora IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bloqueos_fecha_hora ON bloqueos(fecha, hora) WHERE hora IS NOT NULL;
 
 -- Un cliente es "el mismo" si coincide telefono Y correo (ya no por correo único)
 ALTER TABLE clientes DROP CONSTRAINT IF EXISTS clientes_correo_key;

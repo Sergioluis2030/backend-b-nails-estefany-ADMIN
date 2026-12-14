@@ -8,6 +8,12 @@ import { broadcast } from '../config/ws.js'
 import { enviarEmail } from '../config/mailer.js'
 import { buildReservaEmail } from '../templates/reservaEmail.js'
 import { enviarReservaNuevaWhatsApp } from '../utils/send-wathsapp.js'
+import {
+  HORARIOS_ESTUDIO,
+  esFechaValida,
+  esHoraValida,
+  verificarBloqueo
+} from '../utils/horarios.js'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
@@ -16,24 +22,36 @@ const router = express.Router()
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
+function borrarArchivoSubido(file) {
+  if (!file) return
+  try { fs.unlinkSync(path.join(file.destination, file.filename)) } catch {}
+}
+
 // PUBLICO - Crear reserva con foto
 router.post('/', upload.single('fotoPago'), sanitizeInput, validateReserva, async (req,res)=>{
   if(!req.file) return res.status(400).json({ error: 'Foto de comprobante requerida' })
 
   const { nombre, telefono, servicio, correo, fecha, horario, notas } = req.body
+  const fechaNormalizada = String(fecha).slice(0, 10)
   const hoy = new Date()
   const anioCarpeta = hoy.getFullYear()
   const mesCarpeta = String(hoy.getMonth()+1).padStart(2,'0')
   const fotoPath = `/uploads/pagos/${anioCarpeta}/${mesCarpeta}/${req.file.filename}`
 
-  // QUERY PREPARADA - $1,$2... evita SQL injection totalmente
-  const query = `
-    INSERT INTO reservas (nombre, telefono, servicio, correo, fecha, horario, notas, foto_pago_path, estado)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pendiente')
-    RETURNING id, nombre, telefono, servicio, correo, fecha, horario, notas, foto_pago_path, estado, created_at
-  `
   try{
-    const result = await pool.query(query, [nombre, telefono, servicio, correo, fecha, horario, notas || null, fotoPath])
+    const bloqueo = await verificarBloqueo(fechaNormalizada, horario)
+    if(bloqueo){
+      borrarArchivoSubido(req.file)
+      return res.status(409).json({ error: 'La fecha o el horario seleccionado no está disponible' })
+    }
+
+    // QUERY PREPARADA - $1,$2... evita SQL injection totalmente
+    const query = `
+      INSERT INTO reservas (nombre, telefono, servicio, correo, fecha, horario, notas, foto_pago_path, estado)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pendiente')
+      RETURNING id, nombre, telefono, servicio, correo, fecha, horario, notas, foto_pago_path, estado, created_at
+    `
+    const result = await pool.query(query, [nombre, telefono, servicio, correo, fechaNormalizada, horario, notas || null, fotoPath])
     const reserva = result.rows[0]
     // Construir URL completa para frontend
     reserva.fotoPagoUrl = `${req.protocol}://${req.get('host')}${reserva.foto_pago_path}`
@@ -43,21 +61,46 @@ router.post('/', upload.single('fotoPago'), sanitizeInput, validateReserva, asyn
     res.status(201).json({ message: 'Reserva creada', reserva })
   }catch(e){
     // Si falla, borrar foto subida
-    try{ fs.unlinkSync(path.join(req.file.destination, req.file.filename)) }catch{}
+    borrarArchivoSubido(req.file)
     console.error(e)
     res.status(500).json({ error: 'Error guardando reserva' })
   }
 })
 
-// PUBLICO - Horarios ocupados por fecha
+// PUBLICO - Horarios ocupados y bloqueados por fecha
 router.get('/horarios/:fecha', sanitizeInput, async (req,res)=>{
   const { fecha } = req.params
+  if(!esFechaValida(fecha)){
+    return res.status(400).json({ error: 'fecha inválida, formato YYYY-MM-DD' })
+  }
   try{
-    const result = await pool.query(`
-      SELECT horario FROM reservas
-      WHERE fecha = $1 AND estado IN ('pendiente','completada')
-    `, [fecha])
-    res.json({ fecha, ocupados: result.rows.map(r=> r.horario) })
+    const [reservasRes, bloqueosRes] = await Promise.all([
+      pool.query(`
+        SELECT horario FROM reservas
+        WHERE fecha = $1 AND estado IN ('pendiente','completada')
+      `, [fecha]),
+      pool.query(`
+        SELECT hora, motivo FROM bloqueos
+        WHERE fecha = $1
+      `, [fecha])
+    ])
+
+    const bloqueoDia = bloqueosRes.rows.find(b => b.hora === null)
+    if(bloqueoDia){
+      return res.json({
+        fecha,
+        bloqueado: true,
+        motivo: bloqueoDia.motivo || null,
+        ocupados: [...HORARIOS_ESTUDIO],
+        horasBloqueadas: [...HORARIOS_ESTUDIO]
+      })
+    }
+
+    const horasReservadas = reservasRes.rows.map(r => r.horario)
+    const horasBloqueadas = bloqueosRes.rows.map(b => b.hora).filter(Boolean)
+    const ocupados = [...new Set([...horasReservadas, ...horasBloqueadas])]
+
+    res.json({ fecha, bloqueado: false, ocupados, horasBloqueadas })
   }catch(e){
     console.error(e)
     res.status(500).json({ error: 'Error consultando horarios' })
@@ -130,12 +173,27 @@ router.patch('/:id', authMiddleware, sanitizeInput, async (req,res)=>{
 
   const updates = { estado }
   if(fecha !== undefined){
-    if(!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return res.status(400).json({ error: 'Fecha inválida' })
+    if(!esFechaValida(fecha)) return res.status(400).json({ error: 'Fecha inválida' })
     updates.fecha = fecha
   }
   if(horario !== undefined){
-    if(!/^\d{2}:\d{2}$/.test(horario)) return res.status(400).json({ error: 'Horario inválido' })
+    if(!esHoraValida(horario)) return res.status(400).json({ error: 'Horario inválido' })
     updates.horario = horario
+  }
+
+  if(estado !== 'cancelada' && (fecha !== undefined || horario !== undefined)){
+    const actual = await pool.query(
+      `SELECT TO_CHAR(fecha, 'YYYY-MM-DD') AS fecha, horario FROM reservas WHERE id = $1`,
+      [req.params.id]
+    )
+    if(actual.rows.length === 0) return res.status(404).json({ error: 'Reserva no encontrada' })
+
+    const fechaFinal = updates.fecha ?? actual.rows[0].fecha
+    const horarioFinal = updates.horario ?? actual.rows[0].horario
+    const bloqueo = await verificarBloqueo(fechaFinal, horarioFinal)
+    if(bloqueo){
+      return res.status(409).json({ error: 'La fecha o el horario seleccionado no está disponible' })
+    }
   }
 
   const keys = Object.keys(updates)

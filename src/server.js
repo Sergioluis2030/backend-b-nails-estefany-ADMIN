@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url'
 import authRoutes from './routes/auth.js'
 import reservasRoutes from './routes/reservas.js'
 import clientesRoutes from './routes/clientes.js'
+import bloqueosRoutes from './routes/bloqueos.js'
 import { initWebSocket } from './config/ws.js'
 import { iniciarWhatsApp } from './utils/send-wathsapp.js'
 
@@ -38,6 +39,7 @@ app.use('/uploads', express.static(uploadsPath))
 app.use('/api/auth', authRoutes)
 app.use('/api/reservas', reservasRoutes)
 app.use('/api/clientes', clientesRoutes)
+app.use('/api/bloqueos', bloqueosRoutes)
 
 app.get('/api/health', (req,res)=> res.json({ status: 'ok', db: 'postgres', timestamp: new Date() }))
 
